@@ -1,279 +1,214 @@
 ---
 name: PWA installable web app
-overview: "Превратить apps/web в устанавливаемое PWA (Progressive Web App): добавить полноценный manifest, service worker через vite-plugin-pwa, недостающие мета-теги, обновить иконки, покрыть тестами и добавить проверку PWA-критериев в CI."
+overview: "Kaneo Web уже устанавливается как PWA (manifest, vite-plugin-pwa, регистрация SW, тесты лежат в main). План доводит реализацию до рабочего состояния: возвращает потерянную CI-проверку, урезает precache (сейчас ~23 МБ), чинит устаревание кэша SW после смены KANEO_API_URL, задаёт заголовки кэширования в nginx и документирует поведение для self-hosting. Каждый этап — один PR от origin/main."
 todos:
-  - id: deps
-    content: Добавить vite-plugin-pwa, workbox-window, sharp в apps/web/package.json
-    status: in_progress
-  - id: vite-config
-    content: Настроить VitePWA плагин в apps/web/vite.config.ts (generateSW, runtimeCaching, devOptions)
+  - id: baseline
+    content: "База уже в main: manifest, иконки, мета-теги, VitePWA, register-sw с i18n-тостами, unit-тесты (коммиты 09569e18, 72cbd01b, 8f997638, c4ad4012)"
+    status: completed
+  - id: stage-01-pwa-ci-check
+    content: "Этап 01 (stage/01-pwa-ci-check): вернуть проверку PWA-артефактов в CI (шаг в job build), проверять dist, а не исходники; тест на скрипт"
     status: pending
-  - id: icons
-    content: Написать scripts/generate-pwa-icons.mjs и перегенерировать иконки (any + maskable варианты)
+  - id: stage-02-lean-precache
+    content: "Этап 02 (stage/02-lean-precache): precache только app shell с бюджетом в verify-pwa, runtime-кэш только same-origin статики, dev SW по opt-in"
     status: pending
-  - id: manifest
-    content: Дополнить apps/web/public/site.webmanifest (start_url, scope, id, description, icons any/maskable)
+  - id: stage-03-sw-runtime-config
+    content: "Этап 03 (stage/03-sw-runtime-config): env.sh обновляет ревизии precache для чанков с runtime-конфигом, чтобы смена KANEO_API_URL доходила до клиентов"
     status: pending
-  - id: html-meta
-    content: Добавить theme-color и mobile-web-app-capable мета-теги в apps/web/index.html
+  - id: stage-04-sw-cache-headers
+    content: "Этап 04 (stage/04-sw-cache-headers): no-cache для sw.js, index.html, site.webmanifest в nginx.conf и nginx.kaneo.conf с сохранением security-заголовков; проверка в CI"
     status: pending
-  - id: register-sw
-    content: Создать apps/web/src/lib/pwa/register-sw.ts и вызвать из main.tsx
+  - id: stage-05-pwa-docs
+    content: "Этап 05 (stage/05-pwa-docs): документация установки и требований к reverse proxy; список fork-only PWA-файлов для upstream sync"
     status: pending
-  - id: tests
-    content: Написать тесты register-sw.test.ts и manifest.test.ts
+  - id: status-sync
+    content: "Последний todo автопилота: сверить статусы всех этапов с PR (completed — смержен, in_progress — PR открыт) и закоммитить правку плана"
     status: pending
-  - id: ci
-    content: Добавить job pwa-audit с Lighthouse CI в .github/workflows/ci.yml + lighthouserc.json
+  - id: owner-staging-install
+    content: "Владелец: ручная проверка установки и тоста обновления на HTTPS-стенде (Chrome/Edge desktop, Chrome Android, Safari iOS)"
     status: pending
-  - id: manual-verify
-    content: Ручная проверка установки PWA в Chrome и через skill verify
+  - id: owner-config-change
+    content: "Владелец: на стенде сменить KANEO_API_URL, перезапустить контейнер, убедиться, что установленный клиент получил новый конфиг"
+    status: pending
+  - id: owner-release
+    content: "Владелец: релиз через Release workflow из main и выкладка на прод"
     status: pending
 isProject: false
 ---
 
-# План: превратить Kaneo Web в устанавливаемое PWA (Chrome install icon)
+# План: довести PWA Kaneo Web до рабочего состояния
 
-## Контекст (что уже есть)
+Разбор исходного плана и причины изменений — в `docs/plan-review.md`.
 
-- `apps/web/index.html` уже содержит `<link rel="manifest" href="/site.webmanifest" />`, `favicon.svg`, `apple-touch-icon.png`, но **нет** `<meta name="theme-color">` и `<meta name="mobile-web-app-capable">`.
-- `apps/web/public/site.webmanifest` существует, но неполный: нет `start_url`, `scope`, `id`, `description`; иконки (`web-app-manifest-192x192.png`, `web-app-manifest-512x512.png`) объявлены только с `"purpose": "maskable"` — Chrome для показа иконки установки в омнибоксе надёжнее работает, когда есть иконка с `"purpose": "any"`.
-- **Service worker отсутствует полностью** — это главная причина, почему Chrome не показывает иконку установки (для installability нужен manifest + зарегистрированный SW с fetch-хендлером, отданный по HTTPS/localhost).
-- `apps/web/vite.config.ts` не использует `vite-plugin-pwa` — плагин не установлен.
-- CI (`.github/workflows/ci.yml`) имеет джобы `lint`, `unit`, `build`, `integration`, `docker-build`, но нет проверки PWA/installability.
-- Тесты в `apps/web` — Vitest + Testing Library, паттерн `src/**/*.test.{ts,tsx}`, setup в `apps/web/src/test/setup.ts`.
+## Состояние на `origin/main` (c863a9e9)
 
-## Диаграмма изменений
+Уже сделано и проверено (`vp test` по `src/lib/pwa` и `src/manifest.test.ts`: 5/5):
+
+- `apps/web/public/site.webmanifest`: `id`, `start_url`, `scope`, `description`, иконки 192/512 `any` + `maskable`.
+- `apps/web/index.html`: `theme-color`, `mobile-web-app-capable`, Apple-мета-теги.
+- `apps/web/vite.config.ts`: `VitePWA` (`registerType: "prompt"`, `manifest: false`, `injectRegister: false`, `devOptions.enabled: true`).
+- `apps/web/src/lib/pwa/register-sw.ts` + тест, вызов из `main.tsx`, ключи `pwa.*` во всех локалях.
+- `apps/web/scripts/generate-pwa-icons.mjs`, `apps/web/scripts/verify-pwa.mjs`.
+
+Проблемы, которые закрывает план:
+
+1. CI-проверки PWA нет: job `pwa-audit` потерян при upstream sync (`ecfc6251`), `verify-pwa.mjs` никто не вызывает.
+2. Precache: 777 файлов, ~23 МБ (шрифты подсветки shiki, mermaid/elk, cytoscape). Каждый новый клиент качает всё это при первом визите.
+3. `env.sh` переписывает `*.js` при старте контейнера, а у хэшированных чанков в precache `revision: null`. После смены `KANEO_API_URL` без пересборки SW продолжает отдавать старые чанки (4 чанка содержат плейсхолдер).
+4. nginx не задаёт `Cache-Control` для `sw.js`, `index.html`, `site.webmanifest`.
+5. Runtime-кэш ловит любые `*.js`/`*.css`/картинки с любых origin; правило `NetworkOnly` для API завязано на путь `/api/`.
+6. Документации по установке и требованиям к прокси нет.
+
+## Правила для каждого этапа
+
+- Один этап = один PR. Ветка от свежего `origin/main`:
+
+```bash
+git fetch origin
+git switch -c stage/NN-<slug> origin/main
+```
+
+- Этап начинается только после того, как все его зависимости смержены в `main`. Мержит владелец; автопилот не мержит и ждёт.
+- В том же PR перевести свой todo в `status: completed` во frontmatter этого файла. Менять только свою строку `status`, чтобы параллельные PR не конфликтовали.
+- Локальные проверки перед push (минимум; этап может добавить свои):
+
+```bash
+pnpm --filter @kaneo/web test
+pnpm --filter @kaneo/web typecheck
+pnpm --filter @kaneo/web build && node apps/web/scripts/verify-pwa.mjs
+pnpm lint
+```
+
+- Завершение:
+
+```bash
+git push -u origin stage/NN-<slug>
+gh pr create --base main --head stage/NN-<slug> --title "<type>(<scope>): <subject>" --body-file <body-file>
+```
+
+- Заголовок PR — Conventional Commits (проверяет `pr-title.yml` через commitlint), subject со строчной буквы. Описание — по `.github/PULL_REQUEST_TEMPLATE.md`, на русском.
+- Замечания Bugbot и ревьюеров исправляются новыми коммитами в той же ветке, без нового PR. Force-push только `--force-with-lease`.
+- Секреты не коммитить. `secret-scan` (TruffleHog) в CI должен оставаться зелёным.
+
+## Зависимости и параллельность
 
 ```mermaid
-flowchart TD
-    A[apps/web/vite.config.ts] -->|"добавить VitePWA()"| B[vite-plugin-pwa generates sw.js + injects manifest link]
-    C[apps/web/public/site.webmanifest] -->|"дополнить полями + иконки any"| D[Валидный Web App Manifest]
-    E[apps/web/index.html] -->|"добавить theme-color, mobile-web-app-capable"| F[Полные PWA meta-теги]
-    G[apps/web/src/main.tsx] -->|"registerSW из virtual:pwa-register"| H[Активный Service Worker]
-    B --> I[Chrome видит manifest + SW]
-    D --> I
-    F --> I
-    H --> I
-    I --> J["Иконка установки в омнибоксе + Установка на рабочий стол/в панель задач"]
-    K[.github/workflows/ci.yml] -->|"новый job pwa-audit"| L[Lighthouse CI проверяет installability]
+flowchart LR
+    S1[01 pwa-ci-check] --> S2[02 lean-precache]
+    S2 --> S3[03 sw-runtime-config]
+    S4[04 sw-cache-headers]
+    S3 --> S5[05 pwa-docs]
+    S4 --> S5
+    S5 --> SYNC[status-sync]
+    SYNC --> OWN[owner steps]
 ```
 
-## TODO 1 — Зависимости
+- 01 и 04 можно делать параллельно: оба трогают `.github/workflows/ci.yml`, но разные job (`build` и `docker-build`).
+- 02 зависит от 01 (бюджет precache добавляется в `verify-pwa.mjs`).
+- 03 зависит от 02 (оба меняют опции workbox; 03 опирается на итоговый состав precache).
+- 05 ждёт 03 и 04, чтобы описывать реальное поведение.
 
-- [ ] В `apps/web/package.json` добавить в `devDependencies`:
-  - `vite-plugin-pwa` (последняя версия, совместимая с Vite 7)
-  - `workbox-window` (используется плагином для `virtual:pwa-register`)
-  - `sharp` (только для одноразового скрипта генерации иконок, см. TODO 3)
-- [ ] Выполнить `pnpm install` в корне монорепо.
+## Этап 01 — CI-проверка PWA-артефактов
 
-## TODO 2 — Конфигурация `vite-plugin-pwa` в `apps/web/vite.config.ts`
+Ветка `stage/01-pwa-ci-check`. Зависимости: нет. Параллельно с: 04.
 
-Файл сейчас:
+Объём:
 
-```8:21:apps/web/vite.config.ts
-export default defineConfig({
-  define: {
-    __APP_VERSION__: JSON.stringify(packageJson.version),
-  },
-  base: "/",
-  plugins: [
-    tanstackRouter({ autoCodeSplitting: true }),
-    tailwindcss(),
-    react({
-      babel: {
-        plugins: [["babel-plugin-react-compiler"]],
-      },
-    }),
-  ],
-```
+- `apps/web/scripts/verify-pwa.mjs`: пути от `import.meta.dirname`, а не от `process.cwd()`; проверять только `dist/` (`dist/sw.js`, `dist/site.webmanifest`, `dist/index.html`, наличие файлов иконок из манифеста); убрать fallback на исходный `index.html`; каталог сборки можно передать аргументом (для теста).
+- `apps/web/scripts/verify-pwa.test.mjs` (`node:test`): валидная фикстура проходит; без `sw.js`, без иконки `any` 512, с битым JSON — падает с понятной ошибкой.
+- `.github/workflows/ci.yml`: в job `build` после `pnpm build` шаги `node --test apps/web/scripts/verify-pwa.test.mjs` и `node apps/web/scripts/verify-pwa.mjs`. Отдельный job не заводить: список обязательных job зашит в `scripts/ci/pr-change-classification.mjs` (`required`).
 
-- [ ] Импортировать `VitePWA` из `vite-plugin-pwa` и добавить в массив `plugins` **последним** (после react-плагина).
-- [ ] Настройки плагина:
-  - `registerType: "autoUpdate"` (SW обновляется в фоне без блокировки пользователя).
-  - `manifest: false` — не дублировать конфигурацию, продолжаем использовать статический `public/site.webmanifest`, который плагин просто скопирует и провалидирует наличие ссылки. (Альтернатива — inline `manifest` в конфиге; выбираем `false`, чтобы не плодить два источника правды и не трогать существующий `<link rel="manifest">`.)
-  - `injectRegister: false` — регистрацию SW делаем вручную из `main.tsx` (TODO 5), чтобы контролировать UX уведомления об обновлении через уже используемый `sonner`.
-  - `includeAssets`: `["favicon.svg", "favicon.ico", "favicon-96x96.png", "apple-touch-icon.png"]`.
-  - `workbox`:
-    - `navigateFallback: "/index.html"` — для корректной работы SPA-роутинга офлайн/при кэше.
-    - `navigateFallbackDenylist: [/^\/api/]` — не подменять запросы к API.
-    - `runtimeCaching`:
-      - `urlPattern: /^https?:\/\/.*\/api\//`, `handler: "NetworkOnly"` — данные всегда свежие, приложение не рассчитано на офлайн-работу с бизнес-данными (self-hosted task manager, устаревшие задачи опасны).
-      - `urlPattern` для статичных ассетов (`.js`, `.css`, шрифты) → `handler: "StaleWhileRevalidate"`.
-      - `urlPattern` для изображений (`.png`, `.jpg`, `.svg`) → `handler: "CacheFirst"`, `expiration: { maxEntries: 60, maxAgeSeconds: 30 * 24 * 60 * 60 }`.
-  - `devOptions: { enabled: true, type: "module" }` — чтобы SW работал и в `pnpm dev` для локального тестирования установки.
-- [ ] Добавить `dev-dist` (директория, которую `vite-plugin-pwa` создаёт в dev-режиме) в корневой `.gitignore`.
+Не входит: Lighthouse CI (категория PWA удалена в Lighthouse 12).
 
-## TODO 3 — Иконки
+Критерии приёмки:
 
-- [ ] Создать одноразовый скрипт `apps/web/scripts/generate-pwa-icons.mjs`, использующий `sharp`, чтобы перегенерировать все PNG-иконки из векторного `apps/web/public/favicon.svg` (136×136, квадратный, уже содержит цветной фон `#141414` — идеальный источник):
-  - `web-app-manifest-192x192.png` (192×192, `purpose: any`)
-  - `web-app-manifest-512x512.png` (512×512, `purpose: any`)
-  - `web-app-manifest-192x192-maskable.png` / `web-app-manifest-512x512-maskable.png` — с padding ~10% (safe zone для maskable, т.к. текущие иконки просто растянуты и промаркированы `maskable`, что при обрезке ОС в круг может обрезать логотип).
-  - `apple-touch-icon.png` (180×180, без прозрачности, с небольшим паддингом — Apple не поддерживает alpha-каналы красиво).
-  - `favicon-96x96.png` (96×96).
-  - `favicon.ico` (multi-size 16/32/48).
-- [ ] Запустить скрипт один раз локально (`node apps/web/scripts/generate-pwa-icons.mjs`) и закоммитить результат в `apps/web/public/`. Скрипт **не** встраивается в build pipeline (простой одноразовый инструмент для будущих обновлений логотипа, не добавляет `sharp` в рантайм-зависимости прод-сборки).
+- Job `build` зелёный на PR и падает, если в `dist` нет `sw.js` (подтверждено тестом).
+- `actionlint` и `zizmor` в job `workflows` зелёные.
 
-## TODO 4 — Манифест `apps/web/public/site.webmanifest`
+## Этап 02 — компактный precache и узкий runtime-кэш
 
-Текущее содержимое:
+Ветка `stage/02-lean-precache`. Зависимости: 01.
 
-```1:21:apps/web/public/site.webmanifest
-{
-	"name": "Kaneo",
-	"short_name": "Kaneo",
-	"icons": [
-		{ "src": "/web-app-manifest-192x192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
-		{ "src": "/web-app-manifest-512x512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
-	],
-	"theme_color": "#141414",
-	"background_color": "#141414",
-	"display": "standalone"
-}
-```
+Объём:
 
-- [ ] Дополнить полями:
-  - `"id": "/"`
-  - `"start_url": "/"`
-  - `"scope": "/"`
-  - `"description": "All you need. Nothing you don't. Open source project management that works for you, not against you."`
-  - `"display": "standalone"` (оставить)
-  - `"orientation": "any"`
-  - `"categories": ["productivity", "business"]`
-- [ ] Заменить блок `icons`, добавив по одной записи `purpose: "any"` и `purpose: "maskable"` на каждый размер (4 записи всего) — используя новые файлы из TODO 3.
+- Вынести опции `VitePWA` из `apps/web/vite.config.ts` в отдельный чистый модуль (например `apps/web/pwa-options.ts`), подключить его в `tsconfig.node.json`; тест рядом, в зоне `include` vitest.
+- Precache — только app shell: `index.html`, CSS, entry-чанк, иконки и шрифты. Тяжёлые лениво загружаемые чанки (shiki-грамматики, mermaid/elk, cytoscape и т. п.) исключить через `globPatterns`/`globIgnores`; снизить `maximumFileSizeToCacheInBytes`.
+- `runtimeCaching` только для same-origin: `/assets/*.js|css` — `StaleWhileRevalidate` (не `CacheFirst`: `env.sh` меняет содержимое под тем же URL), same-origin картинки — `CacheFirst` с лимитом. Убрать регэкспы с произвольным origin. Запросы к API (same-origin `/api/` и внешний `KANEO_API_URL`) не кэшируются; `navigateFallbackDenylist` дополнить `/.well-known/`.
+- `devOptions.enabled` только при `KANEO_PWA_DEV=true`.
+- `verify-pwa.mjs`: посчитать суммарный размер precache из `dist/sw.js` и падать при превышении бюджета (по умолчанию 3 МБ, см. открытые вопросы); вывести число записей и размер.
 
-## TODO 5 — `apps/web/index.html`: мета-теги
+Критерии приёмки:
 
-Текущий `<head>`:
+- Размер precache в отчёте `verify-pwa.mjs` не больше бюджета; в описании PR — замеры до/после.
+- Существующие тесты `register-sw`, `manifest` зелёные; новый тест опций проверяет: нет правил для чужих origin, API не кэшируется, dev SW выключен без переменной.
+- Job `smoke` и `docker-build` (браузерные проверки) зелёные.
 
-```26:33:apps/web/index.html
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="shortcut icon" href="/favicon.svg" />
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <meta name="apple-mobile-web-app-title" content="Kaneo" />
-  <link rel="manifest" href="/site.webmanifest" />
+## Этап 03 — смена runtime-конфига доходит до клиентов с SW
 
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="application-name" content="Kaneo">
-```
+Ветка `stage/03-sw-runtime-config`. Зависимости: 02.
 
-- [ ] Добавить сразу после `<link rel="manifest">`:
-  - `<meta name="theme-color" content="#141414" />`
-  - `<meta name="mobile-web-app-capable" content="yes" />`
-  - `<meta name="apple-mobile-web-app-capable" content="yes" />`
-  - `<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />`
-- [ ] `vite-plugin-pwa` с `injectRegister: false` не добавляет теги автоматически — регистрацию SW делаем сами (TODO 6), поэтому HTML менять для регистрации не нужно.
+Проблема: `env.sh` переписывает плейсхолдеры `KANEO_API_URL`, `KANEO_CLIENT_URL`, `KANEO_TURNSTILE_SITE_KEY` во всех `*.js` при старте контейнера. Precache хэшированных чанков хранится по URL (`revision: null`), поэтому после смены переменных и рестарта `sw.js` байт в байт тот же, браузер не обновляет SW, клиенты остаются со старым конфигом.
 
-## TODO 6 — Регистрация Service Worker в приложении
+Объём (рекомендуемый способ, финальный выбор — в PR с обоснованием):
 
-- [ ] Создать `apps/web/src/lib/pwa/register-sw.ts`:
-  - Импортировать `registerSW` из `virtual:pwa-register`.
-  - Экспортировать функцию `initServiceWorker()`, вызывающую `registerSW({ immediate: true, onNeedRefresh, onOfflineReady })`.
-  - `onNeedRefresh` — показывает `toast` (через уже используемый `sonner`, см. `apps/web/src/components/...` паттерны) с кнопкой "Обновить" (или "Update"), которая при клике вызывает `updateSW(true)`.
-  - `onOfflineReady` — тихий `toast.success("Приложение готово к работе офлайн")` (или локализованная строка через `i18next`, см. `apps/web/src/lib/i18n`).
-- [ ] Вызвать `initServiceWorker()` в `apps/web/src/main.tsx` внутри блока `if (!rootElement.innerHTML)`, после `root.render(...)`.
-- [ ] Добавить в `apps/web/src/vite-env.d.ts` (сейчас содержит только `/// <reference types="vite/client" />`) референс `/// <reference types="vite-plugin-pwa/client" />` для типизации `virtual:pwa-register`.
+- В опциях workbox `manifestTransforms`: для записей, чей файл в `dist` содержит плейсхолдер, ставить ревизию-плейсхолдер `KANEO_SW_REVISION` вместо `null`.
+- `apps/web/env.sh` вычисляет `KANEO_SW_REVISION` как sha256 от трёх публичных значений и экспортирует его; `apps/web/env.awk` добавляет этот ключ в белый список подстановки. Значение не читается из пользовательского окружения напрямую и не содержит секретов.
+- Оба образа (`apps/web/Dockerfile`, `Dockerfile.kaneo`) используют один и тот же `env.sh`/`env.awk` — отдельных правок не требуется; проверить.
 
-## TODO 7 — Тесты
+Тесты:
 
-- [ ] `apps/web/src/lib/pwa/register-sw.test.ts`: мокировать `virtual:pwa-register` через `vi.mock`, проверить что:
-  - `initServiceWorker()` вызывает `registerSW` с `immediate: true`.
-  - при вызове `onNeedRefresh` показывается toast (мок `sonner`, аналогично существующим тестам, например `apps/web/src/components/ui/toggle.test.tsx`).
-  - при вызове `onOfflineReady` показывается toast успеха.
-- [ ] `apps/web/src/manifest.test.ts` (новый, простой sanity-тест конфигурации, не требующий браузера):
-  - Прочитать `apps/web/public/site.webmanifest` через `node:fs`, распарсить JSON.
-  - Assert: присутствуют обязательные для installability поля — `name`, `short_name`, `start_url`, `display` ∈ `["standalone","fullscreen","minimal-ui"]`, `icons.length >= 2`.
-  - Assert: среди `icons` есть минимум одна запись с `sizes: "192x192"` и одна с `sizes: "512x512"`, и хотя бы по одной из них имеет `purpose` включающий `"any"`.
-- [ ] Обновить/добавить существующий тест для `apps/web/index.html`, если в проекте уже тестируется HTML (не найдено — пропустить, не создавать новую инфраструктуру ради этого).
-- [ ] Прогнать `pnpm --filter @kaneo/web test` — все тесты зелёные.
+- `scripts/security/web-runtime-env.test.mjs`: два рендера с разными `KANEO_API_URL` дают разный `sw.js`; ревизии меняются только у записей с плейсхолдером; в результате не остаётся сырого `KANEO_SW_REVISION`; враждебные значения из существующих сценариев не попадают в `sw.js` как код.
+- Unit-тест `manifestTransforms` на фикстуре.
 
-## TODO 8 — CI/CD: проверка installability
+Критерии приёмки:
 
-Текущий `.github/workflows/ci.yml` содержит джобы `lint`, `unit`, `build`, `integration`, `docker-build`.
+- `unit` (включая `scripts/security/*.test.mjs`) и `docker-build` зелёные.
+- В описании PR — ручной сценарий: собрать образ, запустить с двумя разными `KANEO_API_URL`, сравнить `sw.js`.
 
-- [ ] Добавить новый job `pwa-audit`, зависящий от `build` (`needs: build`):
+## Этап 04 — заголовки кэширования для SW в nginx
 
-```yaml
-  pwa-audit:
-    runs-on: ubuntu-24.04
-    needs: build
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+Ветка `stage/04-sw-cache-headers`. Зависимости: нет. Параллельно с: 01, 02, 03.
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 10.32.1
+Объём:
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version: 20.20.2
-          cache: pnpm
+- `apps/web/nginx.conf` и `apps/web/nginx.kaneo.conf`: `location = /sw.js`, `location = /index.html`, `location = /site.webmanifest` с `Cache-Control: no-cache`. `add_header` внутри `location` отменяет наследование заголовков с уровня `server`, поэтому security-заголовки (`X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection`, `Referrer-Policy`) повторить в этих блоках (лучше через общий `include`, если оба образа его копируют).
+- `/assets/` не помечать `immutable`: `env.sh` меняет содержимое этих файлов под тем же URL.
+- `scripts/ci/pwa-headers.mjs` + шаг в job `docker-build` после старта бандл-образа: проверить `Cache-Control` и наличие security-заголовков у `/sw.js` и `/`. Для standalone-образа — проверка в `scripts/security/web-runtime-env.test.mjs` (он уже поднимает `nginx.conf`).
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+Критерии приёмки:
 
-      - name: Build web app
-        run: pnpm --filter @kaneo/web build
+- `docker-build`, `split-images`, `unit` зелёные; новая проверка падает, если убрать `no-cache` или security-заголовок.
 
-      - name: Run Lighthouse CI (PWA category)
-        uses: treosh/lighthouse-ci-action@v12
-        with:
-          urls: |
-            http://localhost:4173/
-          configPath: ./apps/web/lighthouserc.json
-          startServerCommand: pnpm --filter @kaneo/web preview -- --port 4173
-          startServerReadyPattern: "Local:"
-          uploadArtifacts: true
-          temporaryPublicStorage: true
-```
+## Этап 05 — документация
 
-- [ ] Создать `apps/web/lighthouserc.json` с порогом для категории PWA:
+Ветка `stage/05-pwa-docs`. Зависимости: 03, 04.
 
-```json
-{
-  "ci": {
-    "assert": {
-      "assertions": {
-        "categories:pwa": ["error", { "minScore": 0.9 }]
-      }
-    }
-  }
-}
-```
+Объём:
 
-- [ ] Убедиться, что job не блокирует остальные (не required check на первое время можно оставить обычным, т.к. Lighthouse иногда флэки — но по умолчанию делаем обязательным, при нестабильности вынести в отдельный `nightly.yml`, если возникнут ложные срабатывания).
+- Новая страница в `apps/docs` (например `core/functional/install-as-app.mdx`) + запись в `apps/docs/docs.json`: как установить, нужен HTTPS, как работает тост обновления, что офлайн-работы с данными нет.
+- `apps/docs/core/reverse-proxy/nginx.mdx`: для собственного прокси не кэшировать `sw.js`, `index.html`, `site.webmanifest`; не ставить `immutable` на `/assets/`.
+- `docs/fork-only-changes.md` (или раздел в существующем документе по sync): список fork-only PWA-файлов и CI-шагов, которые нельзя терять при upstream sync.
 
-## TODO 9 — Ручная проверка (после реализации)
+Критерии приёмки:
 
-- [ ] Собрать и поднять прод-сборку: `pnpm --filter @kaneo/web build && pnpm --filter @kaneo/web preview`.
-- [ ] Открыть в Chrome, проверить DevTools → Application → Manifest (нет ошибок, иконки подгружены) и Application → Service Workers (зарегистрирован, статус activated).
-- [ ] Проверить, что в адресной строке Chrome появляется иконка установки (⊕ / компьютер с стрелкой) и через неё приложение устанавливается на рабочий стол/в панель задач/меню приложений.
-- [ ] Прогнать Lighthouse (вкладка Lighthouse в DevTools) с категорией PWA — все installability-чекбоксы зелёные.
-- [ ] Использовать skill `verify` (`c:\repos\kaneo-first\.claude\skills\verify\SKILL.md`) для end-to-end проверки на локальном дев-инстансе перед завершением.
+- `quality` и `build` зелёные; `build` включает `pnpm --filter @kaneo/site seo:check` (сайт хостит docs и проверяет внутренние ссылки).
 
-## Файлы, которые будут изменены/добавлены
+## status-sync — последний todo автопилота
 
-- `apps/web/package.json` — новые devDependencies.
-- `apps/web/vite.config.ts` — подключение `VitePWA`.
-- `apps/web/public/site.webmanifest` — расширенный манифест.
-- `apps/web/public/*.png`, `favicon.ico` — перегенерированные иконки (+ новые maskable-варианты).
-- `apps/web/scripts/generate-pwa-icons.mjs` — новый скрипт (одноразовый инструмент).
-- `apps/web/index.html` — новые meta-теги.
-- `apps/web/src/main.tsx` — вызов `initServiceWorker()`.
-- `apps/web/src/lib/pwa/register-sw.ts` — новый модуль.
-- `apps/web/src/lib/pwa/register-sw.test.ts` — новый тест.
-- `apps/web/src/manifest.test.ts` — новый тест.
-- `apps/web/src/vite-env.d.ts` — добавлен `/// <reference types="vite-plugin-pwa/client" />`.
-- `.gitignore` — добавлен `dev-dist`.
-- `.github/workflows/ci.yml` — новый job `pwa-audit`.
-- `apps/web/lighthouserc.json` — новый конфиг для Lighthouse CI.
+Ветка `stage/06-plan-status-sync` (только если статусы расходятся). Сверить каждый todo этапа с PR: смержен — `completed`, PR открыт — `in_progress`, не начат — `pending`. Owner-todo не трогать. После этого автопилот останавливается.
 
-## Не входит в объём (сознательно, чтобы не переусложнять)
+## Шаги владельца (автопилот до них не доходит)
 
-- Полноценная офлайн-работа с данными задач/проектов (кэширование API-ответов) — рискованно для self-hosted менеджера задач, где актуальность данных критична.
-- Push-уведомления — отдельная большая фича, не запрашивалась.
-- `shortcuts` в манифесте (быстрые действия из контекстного меню иконки) — не запрашивалось, можно добавить позже отдельным тикетом.
+1. `owner-staging-install`: на HTTPS-стенде из `main` проверить в DevTools → Application манифест и SW; установить приложение в Chrome и Edge (desktop), Chrome Android, «На экран Домой» в Safari iOS; передеплоить и убедиться, что появляется тост обновления и кнопка работает.
+2. `owner-config-change`: на стенде сменить `KANEO_API_URL`, перезапустить контейнер, открыть уже установленное приложение — запросы идут на новый адрес не позже второй загрузки.
+3. `owner-release`: запустить Release workflow из `main`, выложить на прод, проверить установку на проде.
+
+## Открытые вопросы (рекомендация по умолчанию)
+
+1. Оставлять ли service worker? Chrome 112+ не требует SW для установки. По умолчанию: оставить, но компактным (тост обновления, быстрые повторные загрузки, офлайн-страница shell).
+2. Бюджет precache. По умолчанию: 3 МБ; в этапе 02 замерить реальный shell и выставить «замер + 25%», если он больше.
+3. Dev SW. По умолчанию: выключен, включается `KANEO_PWA_DEV=true`.
+4. Стратегия обновления. По умолчанию: оставить `prompt` с тостом (не перезагружать вкладку с несохранённым вводом).
+5. Lighthouse CI. По умолчанию: не возвращать; хватает детерминированного `verify-pwa.mjs` и ручной проверки владельца.
+6. Очистка кэшей SW при выходе из аккаунта. По умолчанию: не делать — после этапа 02 кэшируется только same-origin статика без данных воркспейса.
+7. Fork-only или upstream. По умолчанию: fork-only, защищённый списком из этапа 05; предлагать upstream позже отдельно.
+8. Правило в `AGENTS.md` про файл `i-didnt-check-my-work.md` для внешних контрибьюторов. По умолчанию: автопилот его не исполняет; владельцу — удалить или уточнить формулировку.
